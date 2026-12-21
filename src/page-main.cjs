@@ -1,4 +1,4 @@
-const { ipcRenderer } = require('electron');
+const { contextBridge, ipcRenderer } = require('electron');
 
 function forwardNotification(title, options = {}) {
   const payload = {
@@ -100,6 +100,64 @@ function scheduleNotificationPatches(attempt = 0) {
   setTimeout(() => scheduleNotificationPatches(attempt + 1), 250);
 }
 
+/**
+ * Google Messages only shows its video player when canPlayType() accepts the
+ * attachment's MIME type. Chromium rejects video/quicktime (.mov, sent by iPhones)
+ * but plays the files through its MP4 demuxer, so answer as if asked about MP4.
+ * If the codec can't be decoded, the page falls back to its download card.
+ *
+ * Serialized into the page by runInPage(), so it can't use anything outside itself.
+ */
+function patchQuickTimeSupport() {
+  if (globalThis.__gmessagesQuickTimePatched) return;
+  globalThis.__gmessagesQuickTimePatched = true;
+
+  const originalCanPlayType = HTMLMediaElement.prototype.canPlayType;
+  HTMLMediaElement.prototype.canPlayType = function (type) {
+    const mapped = String(type).replace(/^\s*video\/quicktime(?=\s*(;|$))/i, 'video/mp4');
+    return originalCanPlayType.call(this, mapped);
+  };
+}
+
+/**
+ * Google Messages has an inline video player behind a server-side flag (Y692vb) that
+ * is still off for some accounts, which then only get a download card. The page passes
+ * its flags as JSON in window.MW_CONFIG, so switch that one on as it is assigned.
+ * If Google renames or removes the flag, this does nothing.
+ *
+ * Serialized into the page by runInPage(), so it can't use anything outside itself.
+ */
+function enableInlineVideoPlayer() {
+  if (globalThis.__gmessagesInlineVideoPatched) return;
+  globalThis.__gmessagesInlineVideoPatched = true;
+
+  let config;
+  Object.defineProperty(globalThis, 'MW_CONFIG', {
+    configurable: true,
+    enumerable: true,
+    get: () => config,
+    set: (value) => {
+      config =
+        typeof value === 'string'
+          ? value.replace(/(\[\s*"Y692vb"\s*,\s*)0(\s*\])/, '$11$2')
+          : value;
+    },
+  });
+}
+
+/**
+ * Electron runs this file in the isolated world, where prototype changes are
+ * invisible to the page. The Tauri prototype has no contextBridge and is already
+ * running in the page.
+ */
+function runInPage(func) {
+  if (contextBridge) {
+    contextBridge.executeInMainWorld({ func });
+  } else {
+    func();
+  }
+}
+
 function detectUnreadCount() {
   const title = document.title || '';
   const parenMatch = title.match(/\((\d+)\)/);
@@ -170,6 +228,8 @@ function startUnreadWatcher() {
   schedulePublish();
 }
 
+runInPage(enableInlineVideoPlayer);
+runInPage(patchQuickTimeSupport);
 scheduleNotificationPatches();
 
 if (document.readyState === 'loading') {
