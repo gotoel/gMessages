@@ -185,3 +185,376 @@ if (document.readyState === 'loading') {
 if (navigator.serviceWorker) {
   navigator.serviceWorker.addEventListener('controllerchange', applyNotificationPatches);
 }
+
+// ---------------------------------------------------------------------------
+// Inline video player (experimental)
+//
+// Google Messages web only plays some video formats inline; others (notably
+// iPhone .mov files) show up as a file card with a download button. We add a
+// Play button next to those cards. Clicking it presses Google's own download
+// button while a capture is armed, takes the downloaded file before it is
+// saved, and plays it in a <video> element.
+//
+// The capture has two paths:
+//   1. In-page: the download is a blob:/data: link clicked by the page. We
+//      intercept the click and keep the Blob (remembered when it was created,
+//      since pages often revoke the URL right after clicking).
+//   2. Main process: anything that becomes a real browser download while the
+//      capture is armed is saved to a temp file and sent back (see video.js).
+// ---------------------------------------------------------------------------
+
+const VIDEO_EXT = '(?:mov|mp4|m4v|3gp|webm)';
+const VIDEO_FILENAME_ONLY_RE = new RegExp(`^[^\\s/\\\\]+\\.${VIDEO_EXT}$`, 'i');
+const VIDEO_FILENAME_SEARCH_RE = new RegExp(`[^\\s/\\\\"']+\\.${VIDEO_EXT}\\b`, 'gi');
+const DOWNLOAD_LABEL_RE = /download/i;
+const CARD_ATTR = 'data-gmessages-video-card';
+const UI_ATTR = 'data-gmessages-video-ui';
+const CAPTURE_TIMEOUT_MS = 20000;
+const CAPTURE_DOWNLOAD_TIMEOUT_MS = 5 * 60 * 1000;
+const MAX_CARD_ASCENT = 8;
+
+let inlineVideoEnabled = false;
+let videoScanTimer = null;
+let videoObserver = null;
+const videoCapture = { active: null };
+const capturedBlobs = new Map();
+const videoUiCards = new WeakMap();
+
+function endVideoCapture() {
+  const current = videoCapture.active;
+  if (!current) return null;
+  clearTimeout(current.timer);
+  videoCapture.active = null;
+  capturedBlobs.clear();
+  ipcRenderer.send('video:capture-disarm');
+  return current;
+}
+
+function finishVideoCapture(blob) {
+  const current = endVideoCapture();
+  if (current) current.resolve(blob);
+}
+
+function failVideoCapture(error) {
+  const current = endVideoCapture();
+  if (current) current.reject(error instanceof Error ? error : new Error(String(error)));
+}
+
+function captureFromUrl(url) {
+  const blob = capturedBlobs.get(url);
+  if (blob) {
+    finishVideoCapture(blob);
+    return;
+  }
+  fetch(url)
+    .then((res) => res.blob())
+    .then(finishVideoCapture, failVideoCapture);
+}
+
+function isCapturableUrl(url) {
+  return typeof url === 'string' && /^(blob|data):/i.test(url);
+}
+
+/** Returns true when the anchor's download was taken over by an armed capture. */
+function interceptVideoAnchor(anchor) {
+  if (!videoCapture.active) return false;
+  if (!(anchor instanceof HTMLAnchorElement)) return false;
+  const href = anchor.href;
+  if (!isCapturableUrl(href)) return false;
+  captureFromUrl(href);
+  return true;
+}
+
+function patchVideoCaptureHooks() {
+  if (globalThis.__gmessagesVideoHooks) return;
+  globalThis.__gmessagesVideoHooks = true;
+
+  const originalCreateObjectURL = URL.createObjectURL;
+  URL.createObjectURL = function (obj) {
+    const url = originalCreateObjectURL.call(URL, obj);
+    if (videoCapture.active && obj instanceof Blob) capturedBlobs.set(url, obj);
+    return url;
+  };
+
+  const originalAnchorClick = HTMLAnchorElement.prototype.click;
+  HTMLAnchorElement.prototype.click = function () {
+    if (interceptVideoAnchor(this)) return;
+    return originalAnchorClick.call(this);
+  };
+
+  const originalAnchorDispatch = HTMLAnchorElement.prototype.dispatchEvent;
+  HTMLAnchorElement.prototype.dispatchEvent = function (event) {
+    if (event?.type === 'click' && interceptVideoAnchor(this)) return false;
+    return originalAnchorDispatch.call(this, event);
+  };
+
+  const originalOpen = window.open;
+  window.open = function (url, ...rest) {
+    if (videoCapture.active && isCapturableUrl(String(url))) {
+      captureFromUrl(String(url));
+      return null;
+    }
+    return originalOpen.call(this, url, ...rest);
+  };
+
+  document.addEventListener('click', (event) => {
+    if (!videoCapture.active) return;
+    const anchor = event.target?.closest?.('a');
+    if (anchor && interceptVideoAnchor(anchor)) event.preventDefault();
+  }, true);
+
+  ipcRenderer.on('video:capture-started', () => {
+    const current = videoCapture.active;
+    if (!current) return;
+    clearTimeout(current.timer);
+    current.timer = setTimeout(
+      () => failVideoCapture(new Error('timeout')),
+      CAPTURE_DOWNLOAD_TIMEOUT_MS
+    );
+  });
+
+  ipcRenderer.on('video:capture-data', (_event, payload) => {
+    if (!payload?.data) return;
+    finishVideoCapture(new Blob([payload.data], { type: payload.mimeType || '' }));
+  });
+
+  ipcRenderer.on('video:capture-failed', (_event, reason) => {
+    failVideoCapture(new Error(reason || 'download failed'));
+  });
+}
+
+function captureVideo(downloadControl, name) {
+  if (videoCapture.active) failVideoCapture(new Error('superseded'));
+
+  return new Promise((resolve, reject) => {
+    videoCapture.active = {
+      resolve,
+      reject,
+      timer: setTimeout(() => failVideoCapture(new Error('timeout')), CAPTURE_TIMEOUT_MS),
+    };
+    ipcRenderer.send('video:capture-arm', name);
+    try {
+      downloadControl.click();
+    } catch (err) {
+      failVideoCapture(err);
+    }
+  });
+}
+
+function videoMimeType(name, blobType) {
+  if (/^video\//i.test(blobType) && !/quicktime/i.test(blobType)) return blobType;
+  if (/\.webm$/i.test(name)) return 'video/webm';
+  // QuickTime and MP4 share the same container structure; Chromium plays
+  // H.264 (and HEVC, where the hardware decodes it) from either.
+  return 'video/mp4';
+}
+
+function distinctVideoNames(el) {
+  const names = new Set();
+  const text = el.textContent || '';
+  for (const match of text.matchAll(VIDEO_FILENAME_SEARCH_RE)) names.add(match[0]);
+  return names;
+}
+
+function elementLabel(el) {
+  return [
+    el.getAttribute('aria-label'),
+    el.getAttribute('title'),
+    el.getAttribute('data-tooltip'),
+    el.getAttribute('mattooltip'),
+    el.textContent,
+  ].filter(Boolean).join(' ');
+}
+
+function findDownloadControl(root) {
+  const candidates = root.querySelectorAll('button, a, [role="button"]');
+  for (const el of candidates) {
+    if (el.closest(`[${UI_ATTR}]`)) continue;
+    if (DOWNLOAD_LABEL_RE.test(elementLabel(el))) return el;
+  }
+  if (root.matches('button, a, [role="button"]') && DOWNLOAD_LABEL_RE.test(elementLabel(root))) {
+    return root;
+  }
+  return null;
+}
+
+function findVideoCard(start) {
+  let el = start;
+  for (let i = 0; el && el !== document.body && i < MAX_CARD_ASCENT; i += 1) {
+    if (el.closest('[contenteditable="true"], textarea, input')) return null;
+    if (distinctVideoNames(el).size > 1) return null;
+    const control = findDownloadControl(el);
+    if (control) return { card: el, control };
+    el = el.parentElement;
+  }
+  return null;
+}
+
+function* videoNameCandidates() {
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    const text = node.nodeValue.trim();
+    if (text.length < 5 || text.length > 260) continue;
+    if (VIDEO_FILENAME_ONLY_RE.test(text) && node.parentElement) {
+      yield { el: node.parentElement, name: text };
+    }
+  }
+  for (const el of document.body.querySelectorAll('[aria-label], [title]')) {
+    const label = `${el.getAttribute('aria-label') || ''} ${el.getAttribute('title') || ''}`;
+    const match = label.match(VIDEO_FILENAME_SEARCH_RE);
+    if (match) yield { el, name: match[0] };
+  }
+}
+
+function setVideoStatus(ui, message) {
+  const status = ui.querySelector('[data-role="status"]');
+  status.textContent = message || '';
+  status.style.display = message ? 'block' : 'none';
+}
+
+function buildVideoUi(card, control, name) {
+  const ui = document.createElement('div');
+  ui.setAttribute(UI_ATTR, '');
+  ui.style.cssText = 'margin:6px 0;display:flex;flex-direction:column;align-items:flex-start;gap:6px;max-width:100%;';
+
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.textContent = '\u25B6 Play video';
+  button.title = `Play ${name} here`;
+  button.style.cssText = [
+    'font:inherit', 'font-size:13px', 'color:inherit', 'cursor:pointer',
+    'background:rgba(128,128,128,0.18)', 'border:1px solid rgba(128,128,128,0.35)',
+    'border-radius:16px', 'padding:4px 12px',
+  ].join(';');
+
+  const status = document.createElement('div');
+  status.dataset.role = 'status';
+  status.style.cssText = 'font-size:12px;opacity:0.8;display:none;max-width:320px;';
+
+  ui.append(button, status);
+
+  let objectUrl = null;
+  let video = null;
+
+  function collapse() {
+    video?.remove();
+    video = null;
+    if (objectUrl) URL.revokeObjectURL(objectUrl);
+    objectUrl = null;
+    button.textContent = '\u25B6 Play video';
+    button.disabled = false;
+  }
+
+  button.addEventListener('click', async (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+
+    if (video) {
+      collapse();
+      return;
+    }
+
+    button.disabled = true;
+    button.textContent = 'Loading\u2026';
+    setVideoStatus(ui, '');
+
+    try {
+      const blob = await captureVideo(control, name);
+      const typed = new Blob([blob], { type: videoMimeType(name, blob.type) });
+      objectUrl = URL.createObjectURL(typed);
+
+      video = document.createElement('video');
+      video.controls = true;
+      video.autoplay = true;
+      video.playsInline = true;
+      video.preload = 'metadata';
+      video.style.cssText = 'display:block;max-width:min(360px,100%);max-height:480px;border-radius:12px;background:#000;';
+      video.addEventListener('error', () => {
+        collapse();
+        setVideoStatus(
+          ui,
+          'This video\u2019s format can\u2019t be played on this computer. Use the download button instead.'
+        );
+      }, { once: true });
+      video.src = objectUrl;
+      ui.append(video);
+
+      button.textContent = 'Hide video';
+      button.disabled = false;
+    } catch (err) {
+      collapse();
+      setVideoStatus(ui, 'Couldn\u2019t load the video. Use the download button instead.');
+      console.warn('[gMessages] inline video capture failed:', err);
+    }
+  });
+
+  videoUiCards.set(ui, card);
+  return ui;
+}
+
+function removeStaleVideoUi() {
+  for (const ui of document.querySelectorAll(`[${UI_ATTR}]`)) {
+    const card = videoUiCards.get(ui);
+    if (!card || !card.isConnected) ui.remove();
+  }
+}
+
+function scanForVideoCards() {
+  if (!inlineVideoEnabled || !document.body) return;
+  removeStaleVideoUi();
+
+  for (const { el, name } of videoNameCandidates()) {
+    if (el.closest(`[${CARD_ATTR}], [${UI_ATTR}]`)) continue;
+    const found = findVideoCard(el);
+    if (!found) continue;
+    const { card, control } = found;
+    if (card.querySelector(`[${CARD_ATTR}]`)) continue;
+    card.setAttribute(CARD_ATTR, '');
+    card.after(buildVideoUi(card, control, name));
+  }
+}
+
+function scheduleVideoScan() {
+  clearTimeout(videoScanTimer);
+  videoScanTimer = setTimeout(scanForVideoCards, 500);
+}
+
+function startInlineVideo() {
+  if (!document.body) return;
+  patchVideoCaptureHooks();
+  if (!videoObserver) {
+    videoObserver = new MutationObserver((mutations) => {
+      const ours = mutations.every((m) => m.target.closest?.(`[${UI_ATTR}]`));
+      if (!ours) scheduleVideoScan();
+    });
+    videoObserver.observe(document.body, { childList: true, subtree: true, characterData: true });
+  }
+  scheduleVideoScan();
+}
+
+function stopInlineVideo() {
+  videoObserver?.disconnect();
+  videoObserver = null;
+  clearTimeout(videoScanTimer);
+  for (const ui of document.querySelectorAll(`[${UI_ATTR}]`)) ui.remove();
+  for (const card of document.querySelectorAll(`[${CARD_ATTR}]`)) card.removeAttribute(CARD_ATTR);
+}
+
+function setInlineVideoEnabled(enabled) {
+  inlineVideoEnabled = Boolean(enabled);
+  if (inlineVideoEnabled) startInlineVideo();
+  else stopInlineVideo();
+}
+
+function initInlineVideo() {
+  ipcRenderer.on('settings:changed', (_event, key, value) => {
+    if (key === 'inlineVideoPlayer') setInlineVideoEnabled(value !== false);
+  });
+  ipcRenderer.invoke('video:enabled').then(setInlineVideoEnabled, () => {});
+}
+
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', initInlineVideo, { once: true });
+} else {
+  initInlineVideo();
+}

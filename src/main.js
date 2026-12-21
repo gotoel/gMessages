@@ -23,6 +23,7 @@ import {
   applyLaunchAtStartup,
   openSettingsWindow,
 } from './settings.js';
+import { configureVideoCapture, registerVideoHandlers } from './video.js';
 import { configureWindowsNotifications, APP_USER_MODEL_ID } from './windows-notifications.js';
 
 app.setName('gMessages');
@@ -64,6 +65,7 @@ if (!gotLock) {
     registerNotificationHandlers();
     registerServiceWorkerNotificationBridge(PARTITION);
     registerBadgeHandlers();
+    registerVideoHandlers();
     registerShortcuts();
     registerTrayBehaviorApplier(applyTrayClickBehavior);
 
@@ -109,6 +111,8 @@ function configureSession() {
     type: 'service-worker',
     filePath: path.join(__dirname, 'sw-preload.cjs'),
   });
+
+  configureVideoCapture(ses);
 
   ses.setPermissionRequestHandler((_webContents, permission, callback) => {
     callback(ALLOWED_PERMISSIONS.has(permission));

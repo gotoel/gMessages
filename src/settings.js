@@ -31,6 +31,12 @@ export const SETTING_DEFS = {
       { value: 2, label: 'Double click' },
     ],
   },
+  inlineVideoPlayer: {
+    label: 'Play videos inline (experimental)',
+    description: 'Add a Play button to video attachments Google Messages only offers as a download, such as iPhone .mov files.',
+    default: true,
+    type: 'toggle',
+  },
 };
 
 const defaults = Object.fromEntries(
@@ -73,6 +79,9 @@ export function setSetting(key, value) {
   }
   if (key === 'trayOpenClickCount' && trayBehaviorApplier) {
     trayBehaviorApplier();
+  }
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (!win.isDestroyed()) win.webContents.send('settings:changed', key, store.get(key));
   }
 }
 

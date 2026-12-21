@@ -100,6 +100,7 @@ Release artifacts are **unsigned**. macOS builds are not notarized — right-cli
 - Remembers window size and position
 - Single instance — launching again focuses the existing window
 - Global shortcut `Ctrl+Shift+M` to show or hide the window
+- Inline Play button for video attachments Google Messages only offers as a download, such as iPhone `.mov` files (experimental)
 
 ## Tray menu
 
@@ -123,6 +124,7 @@ Open from the tray menu → **gMessages Settings**.
 | Launch at startup | Register with OS to run on login |
 | Start minimized to tray | Skip the main window on launch and stay in the system tray |
 | Tray icon clicks to open | Single click (default) or double click |
+| Play videos inline (experimental) | Add a Play button to video attachments shown as a download card (on by default). HEVC videos play only where the computer's hardware can decode them |
 
 ## Windows note
 
@@ -139,10 +141,11 @@ src/
   badge.js             Unread count and taskbar/dock badge
   shortcuts.js         Global keyboard shortcuts
   settings.js          electron-store + settings window
+  video.js             Download capture for the inline video player
   windows-notifications.js  Windows Start Menu shortcut for notifications
   gpu.js               Optional GPU workarounds
   app-icon.js          Icon path resolution
-  page-main.cjs        Notification interception and unread detection (main world)
+  page-main.cjs        Notification interception, unread detection, inline video player (main world)
   sw-preload.cjs       Service worker notification interception
   settings-preload.cjs Settings window IPC bridge
 ui/
