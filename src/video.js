@@ -1,7 +1,6 @@
 import { app, ipcMain } from 'electron';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { getSetting } from './settings.js';
 
 /**
  * Fallback for the inline video player: when the page arms a capture and the
@@ -35,8 +34,6 @@ export function registerVideoHandlers() {
   ipcMain.on('video:capture-disarm', (event) => {
     armed.delete(event.sender.id);
   });
-
-  ipcMain.handle('video:enabled', () => getSetting('inlineVideoPlayer') !== false);
 }
 
 export function configureVideoCapture(ses) {

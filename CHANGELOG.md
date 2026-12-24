@@ -10,6 +10,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Experimental inline video player: video attachments that Google Messages only shows as a download card (such as iPhone `.mov` files) get a Play button that plays them in the conversation. Can be turned off in gMessages Settings
+- Threads posts linked in a message are shown inline under it, using Threads' official embed. Can be turned off in gMessages Settings
+
+### Fixed
+
+- Only the main Google Messages page reports the unread count, not embedded frames
 
 ## [1.0.0] - 2026-06-06
 

@@ -23,6 +23,7 @@ import {
   applyLaunchAtStartup,
   openSettingsWindow,
 } from './settings.js';
+import { configureEmbeds } from './embeds.js';
 import { configureVideoCapture, registerVideoHandlers } from './video.js';
 import { configureWindowsNotifications, APP_USER_MODEL_ID } from './windows-notifications.js';
 
@@ -113,6 +114,7 @@ function configureSession() {
   });
 
   configureVideoCapture(ses);
+  configureEmbeds(ses);
 
   ses.setPermissionRequestHandler((_webContents, permission, callback) => {
     callback(ALLOWED_PERMISSIONS.has(permission));

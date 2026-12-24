@@ -131,7 +131,12 @@ function detectUnreadCount() {
   return 0;
 }
 
+// This script also runs in every subframe, including third-party embeds; only
+// the top-level Google Messages page should report the unread count.
+const IS_MESSAGES_PAGE = window.top === window && location.hostname === 'messages.google.com';
+
 function startUnreadWatcher() {
+  if (!IS_MESSAGES_PAGE) return;
   if (globalThis.__gmessagesUnreadWatcher) return;
   globalThis.__gmessagesUnreadWatcher = true;
 
@@ -550,11 +555,228 @@ function initInlineVideo() {
   ipcRenderer.on('settings:changed', (_event, key, value) => {
     if (key === 'inlineVideoPlayer') setInlineVideoEnabled(value !== false);
   });
-  ipcRenderer.invoke('video:enabled').then(setInlineVideoEnabled, () => {});
+  ipcRenderer.invoke('settings:get', 'inlineVideoPlayer')
+    .then((value) => setInlineVideoEnabled(value !== false), () => {});
 }
 
-if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', initInlineVideo, { once: true });
-} else {
+
+// ---------------------------------------------------------------------------
+// Inline Threads posts
+//
+// Under messages that link to a Threads post, insert Threads' official embed
+// iframe (the same one websites get from threads.com/embed.js). The main
+// process lets these frames through Google's Content-Security-Policy
+// (see embeds.js).
+// ---------------------------------------------------------------------------
+
+const THREADS_POST_RE = /^https?:\/\/(?:www\.)?threads\.(?:com|net)\/(@[\w.]+)\/post\/([\w-]+)/i;
+const THREADS_TEXT_RE = /https?:\/\/(?:www\.)?threads\.(?:com|net)\/@[\w.]+\/post\/[\w-]+/gi;
+const THREADS_ORIGIN_RE = /^https:\/\/(?:www\.)?threads\.(?:com|net)$/i;
+const THREADS_ATTR = 'data-gmessages-threads';
+const THREADS_LINK_ATTR = 'data-gmessages-threads-link';
+const THREADS_DEFAULT_HEIGHT = 520;
+const THREADS_MAX_HEIGHT = 1600;
+
+let inlineThreadsEnabled = false;
+let threadsScanTimer = null;
+let threadsObserver = null;
+let threadsMessageListener = null;
+
+/** Unwraps redirect links such as https://www.google.com/url?q=<target>. */
+function unwrapLink(href) {
+  try {
+    const url = new URL(href);
+    if (/(^|\.)google\.com$/i.test(url.hostname) && url.pathname === '/url') {
+      return url.searchParams.get('q') || url.searchParams.get('url') || href;
+    }
+  } catch {
+    // not a URL
+  }
+  return href;
+}
+
+function parseThreadsPost(href) {
+  const match = unwrapLink(href || '').match(THREADS_POST_RE);
+  if (!match) return null;
+  const [, user, code] = match;
+  const postUrl = `https://www.threads.com/${user}/post/${encodeURIComponent(code)}`;
+  // Same embed address Threads' own embed.js builds: <permalink>/embed/[?theme=dark]
+  const theme = isPageDark() ? '?theme=dark' : '';
+  return { code, postUrl, embedUrl: `${postUrl}/embed/${theme}` };
+}
+
+function isPageDark() {
+  const rgb = getComputedStyle(document.body).backgroundColor.match(/\d+(\.\d+)?/g);
+  if (!rgb || rgb.length < 3 || (rgb.length > 3 && Number(rgb[3]) === 0)) {
+    return matchMedia('(prefers-color-scheme: dark)').matches;
+  }
+  const [r, g, b] = rgb.map(Number);
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b < 128;
+}
+
+function nearestBlock(el) {
+  let node = el;
+  for (let i = 0; node && node !== document.body && i < 6; i += 1) {
+    const display = getComputedStyle(node).display;
+    if (display !== 'inline' && display !== 'contents') return node;
+    node = node.parentElement;
+  }
+  return el;
+}
+
+function buildThreadsEmbed(post) {
+  const wrap = document.createElement('div');
+  wrap.setAttribute(THREADS_ATTR, post.code);
+  wrap.style.cssText = 'margin:6px 0;width:min(400px,100%);max-width:100%;';
+
+  const frame = document.createElement('iframe');
+  frame.src = post.embedUrl;
+  frame.title = 'Threads post';
+  frame.loading = 'lazy';
+  frame.referrerPolicy = 'strict-origin-when-cross-origin';
+  frame.setAttribute('scrolling', 'no');
+  frame.setAttribute('allowtransparency', 'true');
+  frame.style.cssText = [
+    'display:block', 'width:100%', `height:${THREADS_DEFAULT_HEIGHT}px`,
+    'border:1px solid rgba(128,128,128,0.35)', 'border-radius:12px',
+    'background:transparent', 'color-scheme:normal',
+  ].join(';');
+
+  wrap.append(frame);
+  return wrap;
+}
+
+function hasThreadsEmbedNear(block, code) {
+  const scope = block.parentElement || block;
+  return Boolean(scope.querySelector(`[${THREADS_ATTR}="${CSS.escape(code)}"]`));
+}
+
+function addThreadsEmbed(sourceEl, post) {
+  if (sourceEl.closest('[contenteditable="true"], textarea, input')) return;
+  const block = nearestBlock(sourceEl);
+  if (hasThreadsEmbedNear(block, post.code)) return;
+  block.after(buildThreadsEmbed(post));
+}
+
+function scanForThreadsLinks() {
+  if (!inlineThreadsEnabled || !document.body) return;
+
+  for (const anchor of document.body.querySelectorAll(`a[href]:not([${THREADS_LINK_ATTR}])`)) {
+    const post = parseThreadsPost(anchor.href);
+    if (!post) continue;
+    anchor.setAttribute(THREADS_LINK_ATTR, '');
+    addThreadsEmbed(anchor, post);
+  }
+
+  // Links Google left as plain text rather than an <a>.
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    const text = node.nodeValue;
+    if (!text || text.indexOf('threads.') === -1) continue;
+    const parent = node.parentElement;
+    if (!parent || parent.closest(`a, [${THREADS_ATTR}], [${THREADS_LINK_ATTR}]`)) continue;
+    for (const match of text.matchAll(THREADS_TEXT_RE)) {
+      const post = parseThreadsPost(match[0]);
+      if (post) addThreadsEmbed(parent, post);
+    }
+  }
+}
+
+function findHeight(data, depth = 0) {
+  // Threads' embed posts its content height as a bare number.
+  if (typeof data === 'number' || (typeof data === 'string' && /^\d+(\.\d+)?$/.test(data))) {
+    const n = Number(data);
+    return n > 0 ? n : null;
+  }
+  if (!data || typeof data !== 'object' || depth > 3) return null;
+  for (const [key, value] of Object.entries(data)) {
+    if (/height/i.test(key)) {
+      const n = Number(value);
+      if (Number.isFinite(n) && n > 0) return n;
+    }
+    if (value && typeof value === 'object') {
+      const nested = findHeight(value, depth + 1);
+      if (nested) return nested;
+    }
+  }
+  return null;
+}
+
+/** The embed reports its content height by postMessage; size the iframe to fit. */
+function onThreadsMessage(event) {
+  if (!THREADS_ORIGIN_RE.test(event.origin)) return;
+  let data = event.data;
+  if (typeof data === 'string' && /^[[{]/.test(data.trim())) {
+    try {
+      data = JSON.parse(data);
+    } catch {
+      return;
+    }
+  }
+  const height = findHeight(data);
+  if (!height) return;
+  for (const frame of document.querySelectorAll(`[${THREADS_ATTR}] iframe`)) {
+    if (frame.contentWindow === event.source) {
+      frame.style.height = `${Math.min(Math.ceil(height), THREADS_MAX_HEIGHT)}px`;
+      break;
+    }
+  }
+}
+
+function scheduleThreadsScan() {
+  clearTimeout(threadsScanTimer);
+  threadsScanTimer = setTimeout(scanForThreadsLinks, 500);
+}
+
+function startInlineThreads() {
+  if (!document.body) return;
+  if (!threadsMessageListener) {
+    threadsMessageListener = onThreadsMessage;
+    window.addEventListener('message', threadsMessageListener);
+  }
+  if (!threadsObserver) {
+    threadsObserver = new MutationObserver((mutations) => {
+      const ours = mutations.every((m) => m.target.closest?.(`[${THREADS_ATTR}]`));
+      if (!ours) scheduleThreadsScan();
+    });
+    threadsObserver.observe(document.body, { childList: true, subtree: true, characterData: true });
+  }
+  scheduleThreadsScan();
+}
+
+function stopInlineThreads() {
+  threadsObserver?.disconnect();
+  threadsObserver = null;
+  clearTimeout(threadsScanTimer);
+  if (threadsMessageListener) window.removeEventListener('message', threadsMessageListener);
+  threadsMessageListener = null;
+  for (const el of document.querySelectorAll(`[${THREADS_ATTR}]`)) el.remove();
+  for (const el of document.querySelectorAll(`[${THREADS_LINK_ATTR}]`)) el.removeAttribute(THREADS_LINK_ATTR);
+}
+
+function setInlineThreadsEnabled(enabled) {
+  inlineThreadsEnabled = Boolean(enabled);
+  if (inlineThreadsEnabled) startInlineThreads();
+  else stopInlineThreads();
+}
+
+function initInlineThreads() {
+  ipcRenderer.on('settings:changed', (_event, key, value) => {
+    if (key === 'inlineThreadsEmbeds') setInlineThreadsEnabled(value !== false);
+  });
+  ipcRenderer.invoke('settings:get', 'inlineThreadsEmbeds')
+    .then((value) => setInlineThreadsEnabled(value !== false), () => {});
+}
+
+function initPageEnhancements() {
   initInlineVideo();
+  initInlineThreads();
+}
+
+if (IS_MESSAGES_PAGE) {
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', initPageEnhancements, { once: true });
+  } else {
+    initPageEnhancements();
+  }
 }

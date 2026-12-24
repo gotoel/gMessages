@@ -37,7 +37,16 @@ export const SETTING_DEFS = {
     default: true,
     type: 'toggle',
   },
+  inlineThreadsEmbeds: {
+    label: 'Show Threads posts inline',
+    description: 'Show the post under messages that link to Threads. Loads the embed from Threads (Meta) when the message is on screen.',
+    default: true,
+    type: 'toggle',
+  },
 };
+
+/** Settings the Google Messages page script may read. */
+const PAGE_READABLE_SETTINGS = new Set(['inlineVideoPlayer', 'inlineThreadsEmbeds']);
 
 const defaults = Object.fromEntries(
   Object.entries(SETTING_DEFS).map(([key, def]) => [key, def.default])
@@ -140,6 +149,13 @@ export function registerSettingsHandlers() {
     settings: getAllSettings(),
     defs: getSettingDefs(),
   }));
+
+  ipcMain.handle('settings:get', (_event, key) => {
+    if (!PAGE_READABLE_SETTINGS.has(key)) {
+      throw new Error(`Setting not readable: ${key}`);
+    }
+    return store.get(key);
+  });
 
   ipcMain.handle('settings:set', (_event, key, value) => {
     if (!(key in SETTING_DEFS)) {
