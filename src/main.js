@@ -5,6 +5,7 @@ import { configureGpu } from './gpu.js';
 import {
   createMainWindow,
   openGoogleMessagesSettings,
+  reloadMessages,
   showMainWindow,
   toggleMainWindow,
 } from './window.js';
@@ -73,6 +74,7 @@ if (!gotLock) {
     createTray({
       onToggle: toggleMainWindow,
       onShow: showMainWindow,
+      onReload: reloadMessages,
       onSettings: openSettingsWindow,
       onGoogleSettings: openGoogleMessagesSettings,
       onQuit: quitApp,

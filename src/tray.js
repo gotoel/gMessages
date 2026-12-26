@@ -99,7 +99,7 @@ export function applyTrayClickBehavior() {
   bindTrayOpenBehavior();
 }
 
-export function createTray({ onToggle, onShow, onSettings, onGoogleSettings, onQuit }) {
+export function createTray({ onToggle, onShow, onReload, onSettings, onGoogleSettings, onQuit }) {
   tray = new Tray(createTrayIcon(false));
   trayOnToggle = onToggle;
 
@@ -109,6 +109,10 @@ export function createTray({ onToggle, onShow, onSettings, onGoogleSettings, onQ
     {
       label: 'Show gMessages',
       click: onShow,
+    },
+    {
+      label: 'Reload messages',
+      click: onReload,
     },
     {
       label: 'Google Settings',

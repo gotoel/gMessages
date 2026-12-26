@@ -100,6 +100,13 @@ export function toggleMainWindow({ requireFocus = false } = {}) {
   }
 }
 
+export function reloadMessages() {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.reload();
+  }
+  showMainWindow();
+}
+
 export function openGoogleMessagesSettings() {
   showMainWindow();
   if (mainWindow && !mainWindow.isDestroyed()) {

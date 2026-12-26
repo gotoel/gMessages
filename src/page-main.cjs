@@ -135,6 +135,169 @@ function detectUnreadCount() {
 // the top-level Google Messages page should report the unread count.
 const IS_MESSAGES_PAGE = window.top === window && location.hostname === 'messages.google.com';
 
+// ---------------------------------------------------------------------------
+// Media download watchdog
+//
+// Google's page downloads at most three media files at a time and never times
+// out, so a few stalled downloads (after sleep or a network change) leave every
+// later image spinning until the page reloads. Wrap fetch() for those downloads
+// only: abort when no data arrives for a while, then retry.
+// ---------------------------------------------------------------------------
+
+const MEDIA_DOWNLOAD_HEADER = 'x-goog-download-metadata';
+const MEDIA_STALL_MS = 20000;
+const MEDIA_RETRY_DELAYS_MS = [1000, 3000, 8000];
+const MEDIA_OFFLINE_WAIT_MS = 30000;
+const MEDIA_SPINNER_CHECK_MS = 30000;
+const MEDIA_SPINNER_STUCK_MS = 60000;
+const MEDIA_SPINNER_SELECTOR =
+  'mws-image-message-part [role="progressbar"], mw-video-player [role="progressbar"]';
+
+let activeMediaDownloads = 0;
+
+function isMediaDownload(input, init) {
+  try {
+    const headers = init?.headers ?? (input instanceof Request ? input.headers : null);
+    return Boolean(headers) && new Headers(headers).has(MEDIA_DOWNLOAD_HEADER);
+  } catch {
+    return false;
+  }
+}
+
+function isRetryableStatus(status) {
+  return status === 408 || status === 429 || status >= 500;
+}
+
+/** One attempt, body included; rejects if no data arrives for MEDIA_STALL_MS. */
+async function fetchMediaOnce(originalFetch, input, init, callerSignal) {
+  const controller = new AbortController();
+  const onCallerAbort = () => controller.abort(callerSignal.reason);
+  if (callerSignal?.aborted) onCallerAbort();
+  callerSignal?.addEventListener('abort', onCallerAbort, { once: true });
+
+  let timer = null;
+  const armStallTimer = () => {
+    clearTimeout(timer);
+    timer = setTimeout(
+      () => controller.abort(new Error(`no data for ${MEDIA_STALL_MS / 1000}s`)),
+      MEDIA_STALL_MS
+    );
+  };
+
+  try {
+    armStallTimer();
+    const source = input instanceof Request ? input.clone() : input;
+    const response = await originalFetch(source, { ...init, signal: controller.signal });
+    if (!response.body) return response;
+
+    const chunks = [];
+    const reader = response.body.getReader();
+    for (;;) {
+      armStallTimer();
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+    }
+    return new Response(new Blob(chunks), {
+      status: response.status,
+      statusText: response.statusText,
+      headers: response.headers,
+    });
+  } finally {
+    clearTimeout(timer);
+    callerSignal?.removeEventListener('abort', onCallerAbort);
+  }
+}
+
+function waitForMediaRetry(delay) {
+  return new Promise((resolve) => {
+    setTimeout(() => {
+      if (navigator.onLine) {
+        resolve();
+        return;
+      }
+      const finish = () => {
+        clearTimeout(timer);
+        window.removeEventListener('online', finish);
+        resolve();
+      };
+      const timer = setTimeout(finish, MEDIA_OFFLINE_WAIT_MS);
+      window.addEventListener('online', finish);
+    }, delay);
+  });
+}
+
+async function fetchMediaWithRetry(originalFetch, input, init) {
+  const callerSignal = init?.signal ?? (input instanceof Request ? input.signal : null);
+
+  for (let attempt = 0; ; attempt += 1) {
+    const canRetry = attempt < MEDIA_RETRY_DELAYS_MS.length;
+    let problem;
+    try {
+      const response = await fetchMediaOnce(originalFetch, input, init, callerSignal);
+      if (!canRetry || !isRetryableStatus(response.status)) {
+        if (!response.ok) {
+          console.warn(`[gMessages] media download failed: HTTP ${response.status}`);
+        } else if (attempt > 0) {
+          console.warn(`[gMessages] media download recovered on attempt ${attempt + 1}`);
+        }
+        return response;
+      }
+      problem = `HTTP ${response.status}`;
+    } catch (err) {
+      if (callerSignal?.aborted) throw err;
+      problem = err?.message || String(err);
+      if (!canRetry) {
+        console.warn(`[gMessages] media download gave up after ${attempt + 1} attempts: ${problem}`);
+        throw err;
+      }
+    }
+    console.warn(`[gMessages] media download attempt ${attempt + 1} failed (${problem}), retrying`);
+    await waitForMediaRetry(MEDIA_RETRY_DELAYS_MS[attempt]);
+  }
+}
+
+function patchMediaDownloads() {
+  if (!IS_MESSAGES_PAGE || globalThis.__gmessagesMediaFetchPatched) return;
+  globalThis.__gmessagesMediaFetchPatched = true;
+
+  const originalFetch = globalThis.fetch.bind(globalThis);
+  globalThis.fetch = function (input, init) {
+    if (!isMediaDownload(input, init)) return originalFetch(input, init);
+    activeMediaDownloads += 1;
+    return fetchMediaWithRetry(originalFetch, input, init).finally(() => {
+      activeMediaDownloads -= 1;
+    });
+  };
+
+  watchStuckMediaSpinners();
+}
+
+/**
+ * Logs media that keeps spinning with no download running. That is not a stall
+ * we can retry: usually the phone has not uploaded the file yet.
+ */
+function watchStuckMediaSpinners() {
+  const firstSeen = new WeakMap();
+  const reported = new WeakSet();
+
+  setInterval(() => {
+    if (activeMediaDownloads > 0) return;
+    for (const spinner of document.querySelectorAll(MEDIA_SPINNER_SELECTOR)) {
+      if (reported.has(spinner) || !spinner.checkVisibility()) continue;
+      if (!firstSeen.has(spinner)) firstSeen.set(spinner, Date.now());
+      if (Date.now() - firstSeen.get(spinner) < MEDIA_SPINNER_STUCK_MS) continue;
+      reported.add(spinner);
+      console.warn(
+        '[gMessages] media still loading with no download running; the phone may not have uploaded it'
+      );
+    }
+  }, MEDIA_SPINNER_CHECK_MS);
+}
+
+// Must run before Google's scripts, which keep their own reference to fetch.
+patchMediaDownloads();
+
 function startUnreadWatcher() {
   if (!IS_MESSAGES_PAGE) return;
   if (globalThis.__gmessagesUnreadWatcher) return;

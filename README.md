@@ -102,6 +102,7 @@ Release artifacts are **unsigned**. macOS builds are not notarized — right-cli
 - Global shortcut `Ctrl+Shift+M` to show or hide the window
 - Inline Play button for video attachments Google Messages only offers as a download, such as iPhone `.mov` files (experimental)
 - Threads posts shown inline under messages that link to them, using Threads' official embed
+- Stalled image downloads time out and retry instead of loading forever
 
 ## Tray menu
 
@@ -110,6 +111,7 @@ Right-click the tray icon (Windows) or use the tray menu (macOS/Linux):
 | Item | Action |
 |------|--------|
 | Show gMessages | Open the main window |
+| Reload messages | Reload Google Messages without quitting, for example if it gets stuck |
 | Google Settings | Open Google Messages web settings |
 | gMessages Settings | Open app settings (startup, tray behavior) |
 | Quit | Exit the application |
